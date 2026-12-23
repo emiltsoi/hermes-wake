@@ -1,5 +1,13 @@
 # Changelog
 
+
+## v0.2.1 — 2026-12-23 — tick concurrency cap
+
+The whole-cohort observe pass (13 seats, 32 predicates) had many seats watching the same CPU-bound
+HTTP source at once: the tick's 8 parallel evaluator threads pushed the tail reads past the 5 s
+fetch timeout (`cannot read …: [Errno 54] Connection reset by peer` rows in `wake-log.jsonl`).
+`MAX_TICK_WORKERS = 2` caps concurrent evaluator threads; the same set now evaluates with `errors: 0`.
+
 ## v0.2.0 — 2026-12-23 — first public release
 
 Scrubbed and packaged for a general audience.

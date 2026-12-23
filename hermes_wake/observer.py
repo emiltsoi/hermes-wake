@@ -45,6 +45,9 @@ def allowed_url_netlocs():
     return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
 MAX_FILE_BYTES = 8 * 1024 * 1024
 URL_TIMEOUT_S = 5.0
+# Cap concurrent evaluator threads: the cohort's url predicates (wo_in_my_hand) all read one
+# door host whose requests are CPU-bound; 8 parallel reads blew the 5 s fetch timeout (2026-12-23).
+MAX_TICK_WORKERS = 2
 TICK_DEADLINE_S = 50.0
 OBSERVER_RUNNING_AGE_S = 120.0
 
@@ -953,7 +956,7 @@ def tick(state_root=None, now=None):
 
     results = {}
     if work_items:
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(work_items)))
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_TICK_WORKERS, len(work_items)))
         try:
             futures = []
             for agent, decl_id, decl, mark in work_items:
