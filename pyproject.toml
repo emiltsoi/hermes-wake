@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hermes-wake"
+version = "0.2.0"
+description = "Host-level proactive wake for agent fleets — per-agent predicate declarations and an observe-first observer"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = ["pyyaml"]
+authors = [{ name = "Emil Tsoi" }]
+
+[project.scripts]
+wake = "hermes_wake.cli:main"
+wake-observer = "hermes_wake.observer:main"
+
+[project.urls]
+Homepage = "https://github.com/emiltsoi/hermes-wake"
+
+[tool.hatch.build.targets.wheel]
+packages = ["hermes_wake"]

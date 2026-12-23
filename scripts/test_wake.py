@@ -4,7 +4,7 @@
 
 Run from the repository root with the fleet runtime:
 
-    PY=$(/Users/emil/.hermes/fleet/shared/bin/fleet-runtime-python)   # any python with pytest + PyYAML
+    PY=python3   # any python with pytest + PyYAML
     $PY -m pytest scripts/test_wake.py -q
 
 Every test is black-box at the CLI/store boundary except the evaluator-specific
@@ -57,9 +57,9 @@ def run_observer(env):
 
 
 def load_observer_module():
-    spec = importlib.util.spec_from_file_location("wake_observer_test_impl", str(OBSERVER))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import hermes_wake.observer as module
     return module
 
 
@@ -84,14 +84,14 @@ def clean_env():
 @pytest.fixture()
 def env(tmp_path):
     home = tmp_path / "hermes-home"
-    memories = home / "profiles" / "linda" / "memories"
+    memories = home / "profiles" / "alice" / "memories"
     memories.mkdir(parents=True)
     state = tmp_path / "wake-state"
     result = clean_env()
     result.update(
         {
             "HERMES_HOME": str(home),
-            "HERMES_PROFILE": "linda",
+            "HERMES_PROFILE": "alice",
             "WAKE_STATE_DIR": str(state),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
@@ -104,24 +104,24 @@ def state_dir(env):
 
 
 def profile_dir(env):
-    return Path(env["HERMES_HOME"]) / "profiles" / "linda"
+    return Path(env["HERMES_HOME"]) / "profiles" / "alice"
 
 
 def memory_path(env):
     return profile_dir(env) / "memories" / "MEMORY.md"
 
 
-def predicates_file(env, wife="linda"):
-    return state_dir(env) / "predicates" / (wife + ".yaml")
+def predicates_file(env, agent="alice"):
+    return state_dir(env) / "predicates" / (agent + ".yaml")
 
 
 def write_seats(env, entries=None):
     if entries is None:
         entries = [
             {
-                "wife": "linda",
+                "agent": "alice",
                 "profile_home": str(profile_dir(env)),
-                "mesh_address": "linda",
+                "mesh_address": "alice",
                 "mode": "observe",
             }
         ]
@@ -193,7 +193,7 @@ def test_add_types(env):
                 "--type",
                 "json_field",
                 "--url",
-                "http://127.0.0.1:8892/holding/linda",
+                "http://127.0.0.1:8892/holding/alice",
                 "--pointer",
                 "/ids",
             ],
@@ -277,7 +277,7 @@ def test_refuse_bounds(env):
         ("cap rate too high", count_args(cap="25/1")),
         (
             "path outside",
-            count_args(path=Path(os.environ.get("TMPDIR", "/tmp")) / "not-in-linda-profile"),
+            count_args(path=Path(os.environ.get("TMPDIR", "/tmp")) / "not-in-alice-profile"),
         ),
         (
             "url not allowlisted",
@@ -422,14 +422,14 @@ def test_count_threshold_edges(env):
     chars = module.evaluate_declaration(
         "chars",
         {"type": "count_threshold", "params": {"path": str(unicode_path), "measure": "chars", "limit": 2, "pct": 0.5}},
-        "linda",
+        "alice",
         None,
     )
     assert "unicode.txt 1/2 = 50% <= 50%" == chars["evidence"]
     bytes_result = module.evaluate_declaration(
         "bytes",
         {"type": "count_threshold", "params": {"path": str(unicode_path), "measure": "bytes", "limit": 4, "pct": 0.5}},
-        "linda",
+        "alice",
         None,
     )
     assert "unicode.txt 2/4 = 50% <= 50%" == bytes_result["evidence"]
@@ -438,7 +438,7 @@ def test_count_threshold_edges(env):
     lines = module.evaluate_declaration(
         "lines",
         {"type": "count_threshold", "params": {"path": str(lines_path), "measure": "lines", "limit": 4, "pct": 0.5}},
-        "linda",
+        "alice",
         None,
     )
     assert "lines.txt 2/4 = 50% <= 50%" == lines["evidence"], "a terminal newline adds no line"
@@ -531,31 +531,31 @@ def test_json_field_added_only(monkeypatch, env):
     monkeypatch.setattr(module, "fetch_url", fake_fetch)
     decl = {
         "type": "json_field",
-        "params": {"url": "http://127.0.0.1:8892/holding/linda", "pointer": "/ids"},
+        "params": {"url": "http://127.0.0.1:8892/holding/alice", "pointer": "/ids"},
     }
 
     mark = None
-    result = module.evaluate_declaration("json", decl, "linda", mark)
+    result = module.evaluate_declaration("json", decl, "alice", mark)
     assert result["decision"] == "no_fire", "first evaluation stores the baseline"
     mark = result["mark"]
 
-    result = module.evaluate_declaration("json", decl, "linda", mark)
+    result = module.evaluate_declaration("json", decl, "alice", mark)
     assert result["decision"] == "no_fire", "a reorder is not an addition"
     mark = result["mark"]
 
-    result = module.evaluate_declaration("json", decl, "linda", mark)
+    result = module.evaluate_declaration("json", decl, "alice", mark)
     assert result["decision"] == "no_fire", "a removal is not an addition"
     mark = result["mark"]
 
-    result = module.evaluate_declaration("json", decl, "linda", mark)
+    result = module.evaluate_declaration("json", decl, "alice", mark)
     assert result["decision"] == "would_wake", "a genuinely added list element fires"
 
-    result = module.evaluate_declaration("json", decl, "linda", None)
+    result = module.evaluate_declaration("json", decl, "alice", None)
     assert result["decision"] == "no_fire", "scalar first evaluation is a baseline"
-    result = module.evaluate_declaration("json", decl, "linda", result["mark"])
+    result = module.evaluate_declaration("json", decl, "alice", result["mark"])
     assert result["decision"] == "would_wake", "a scalar change fires"
 
-    result = module.evaluate_declaration("json", decl, "linda", result["mark"])
+    result = module.evaluate_declaration("json", decl, "alice", result["mark"])
     assert result["decision"] == "error", "an unresolvable pointer is an error"
 
 
@@ -573,12 +573,12 @@ def test_endpoint_body_sha(monkeypatch, env):
     monkeypatch.setattr(module, "fetch_url", fake_fetch)
     decl = {"type": "endpoint_body", "params": {"url": "http://127.0.0.1:8892/state"}}
 
-    first = module.evaluate_declaration("endpoint", decl, "linda", None)
+    first = module.evaluate_declaration("endpoint", decl, "alice", None)
     assert first["decision"] == "no_fire", "first evaluation stores the baseline"
-    second = module.evaluate_declaration("endpoint", decl, "linda", first["mark"])
+    second = module.evaluate_declaration("endpoint", decl, "alice", first["mark"])
     assert second["decision"] == "would_wake"
     assert re.match(r"sha256=[0-9a-f]{16} was [0-9a-f]{16}$", second["evidence"])
-    third = module.evaluate_declaration("endpoint", decl, "linda", second["mark"])
+    third = module.evaluate_declaration("endpoint", decl, "alice", second["mark"])
     assert third["decision"] == "error", "a non-2xx response is an error, not a fire"
 
     class RejectingOpener:
@@ -633,7 +633,7 @@ def test_source_error_counts(monkeypatch, env):
     big = module.evaluate_declaration(
         "big",
         {"type": "count_threshold", "params": {"path": str(too_big), "measure": "bytes", "limit": module.MAX_FILE_BYTES * 2, "pct": 0.5}},
-        "linda",
+        "alice",
         None,
     )
     assert big["decision"] == "error", "a file over 8 MiB is an error"
@@ -666,7 +666,7 @@ def test_observe_no_send(monkeypatch, env):
     row = rows[0]
     assert row["decision"] == "would_wake"
     assert row["decision"] != "wake"
-    assert set(row) == {"ts", "wife", "predicate", "decision", "evidence", "message_id", "door", "would_suppress"}
+    assert set(row) == {"ts", "agent", "predicate", "decision", "evidence", "message_id", "door", "would_suppress"}
     assert row["message_id"] is None
     assert row["would_suppress"] is None
 
@@ -700,7 +700,7 @@ def test_cap_would_suppress(env, tmp_path):
             json.dumps(
                 {
                     "ts": old_ts,
-                    "wife": "linda",
+                    "agent": "alice",
                     "predicate": "memory",
                     "decision": "would_wake",
                     "evidence": "seeded outside the window",
@@ -750,20 +750,20 @@ def test_seats_filter(env):
     proc = add_count(env, memory, "memory", cap="1/7", pct="0.8", limit="10")
     assert_added(proc)
     source = predicates_file(env).read_bytes()
-    predicates_file(env, "isa").write_bytes(source)
+    predicates_file(env, "other").write_bytes(source)
     predicates_file(env, "michi").write_bytes(source)
     write_seats(
         env,
         [
-            {"wife": "linda", "profile_home": str(profile_dir(env)), "mesh_address": "linda", "mode": "observe"},
-            {"wife": "isa", "profile_home": "/tmp/isa", "mesh_address": "isa", "mode": "off"},
+            {"agent": "alice", "profile_home": str(profile_dir(env)), "mesh_address": "alice", "mode": "observe"},
+            {"agent": "other", "profile_home": "/tmp/other", "mesh_address": "other", "mode": "off"},
         ],
     )
 
     tick_ok(env)
     rows = read_log_rows(env)
     assert rows
-    assert {row["wife"] for row in rows} == {"linda"}
+    assert {row["agent"] for row in rows} == {"alice"}
     heartbeat = json.loads((state_dir(env) / "heartbeat.json").read_text(encoding="utf-8"))
     assert heartbeat["seats"] == 1
 
@@ -827,8 +827,8 @@ def test_list_json_shape(env):
     listed = run_wake(env, "list", "--json")
     assert listed.returncode == 0, listed.stderr
     data = json.loads(listed.stdout)
-    assert set(data) == {"wife", "declarations_file", "predicates", "observer"}
-    assert data["wife"] == "linda"
+    assert set(data) == {"agent", "declarations_file", "predicates", "observer"}
+    assert data["agent"] == "alice"
     assert len(data["predicates"]) == 1
     pred = data["predicates"][0]
     assert set(pred) == {"id", "type", "enabled", "state", "cap", "last_evaluated", "last_fired", "flags"}
@@ -872,7 +872,7 @@ def test_profile_path_rules(tmp_path):
         result.update(
             {
                 "HERMES_HOME": str(home),
-                "HERMES_PROFILE": "linda",
+                "HERMES_PROFILE": "alice",
                 "WAKE_STATE_DIR": str(state),
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
@@ -899,39 +899,39 @@ def test_profile_path_rules(tmp_path):
             "inspect memory",
         )
 
-    real_profile = tmp_path / "real-linda"
+    real_profile = tmp_path / "real-alice"
     real_memory = real_profile / "memories" / "MEMORY.md"
     real_memory.parent.mkdir(parents=True)
     real_memory.write_text("x", encoding="utf-8")
     symlink_home = tmp_path / "symlink-home"
     (symlink_home / "profiles").mkdir(parents=True)
-    os.symlink(str(real_profile), str(symlink_home / "profiles" / "linda"))
+    os.symlink(str(real_profile), str(symlink_home / "profiles" / "alice"))
     symlink_env = make_env(symlink_home, tmp_path / "symlink-state")
-    linked_memory = symlink_home / "profiles" / "linda" / "memories" / "MEMORY.md"
+    linked_memory = symlink_home / "profiles" / "alice" / "memories" / "MEMORY.md"
     proc = run_wake(symlink_env, *count_command(linked_memory))
     assert proc.returncode == 0, "a symlinked profile is legal through realpath: " + proc.stderr
 
     traversal_home = tmp_path / "traversal-home"
-    linda = traversal_home / "profiles" / "linda" / "memories"
-    isa = traversal_home / "profiles" / "isa" / "memories"
-    linda.mkdir(parents=True)
-    isa.mkdir(parents=True)
-    (isa / "MEMORY.md").write_text("secret sibling", encoding="utf-8")
+    alice = traversal_home / "profiles" / "alice" / "memories"
+    other = traversal_home / "profiles" / "other" / "memories"
+    alice.mkdir(parents=True)
+    other.mkdir(parents=True)
+    (other / "MEMORY.md").write_text("secret sibling", encoding="utf-8")
     traversal_env = make_env(traversal_home, tmp_path / "traversal-state")
-    traversal = traversal_home / "profiles" / "linda" / ".." / "isa" / "memories" / "MEMORY.md"
+    traversal = traversal_home / "profiles" / "alice" / ".." / "other" / "memories" / "MEMORY.md"
     proc = run_wake(traversal_env, *count_command(traversal))
     assert proc.returncode == 2
     assert "outside" in proc.stderr
-    assert not (tmp_path / "traversal-state" / "predicates" / "linda.yaml").exists()
+    assert not (tmp_path / "traversal-state" / "predicates" / "alice.yaml").exists()
 
     unset_env = make_env(traversal_home, tmp_path / "unset-state")
     unset_env.pop("HERMES_PROFILE", None)
-    proc = run_wake(unset_env, *count_command(linda / "MEMORY.md"))
+    proc = run_wake(unset_env, *count_command(alice / "MEMORY.md"))
     assert proc.returncode == 2
     assert "HERMES_PROFILE" in proc.stderr
 
     override_home = tmp_path / "override-home"
-    override_memory = override_home / "profiles" / "linda" / "memories" / "MEMORY.md"
+    override_memory = override_home / "profiles" / "alice" / "memories" / "MEMORY.md"
     override_memory.parent.mkdir(parents=True)
     override_memory.write_text("x", encoding="utf-8")
     override_env = make_env(override_home, tmp_path / "override-state")
@@ -939,29 +939,29 @@ def test_profile_path_rules(tmp_path):
     assert proc.returncode == 0, "HERMES_HOME makes the temp profile legal: " + proc.stderr
 
     # rev4: a Hermes session sets HERMES_HOME to the profile dir itself. That dir IS the
-    # wife's profile root, so her own MEMORY.md is legal and a sibling wife is still refused.
-    session_home = tmp_path / "session-home" / "profiles" / "linda"
+    # agent's profile root, so her own MEMORY.md is legal and a sibling agent is still refused.
+    session_home = tmp_path / "session-home" / "profiles" / "alice"
     session_memory = session_home / "memories" / "MEMORY.md"
     session_memory.parent.mkdir(parents=True)
     session_memory.write_text("x", encoding="utf-8")
-    session_sibling = tmp_path / "session-home" / "profiles" / "isa" / "memories"
+    session_sibling = tmp_path / "session-home" / "profiles" / "other" / "memories"
     session_sibling.mkdir(parents=True)
     (session_sibling / "MEMORY.md").write_text("secret sibling", encoding="utf-8")
     session_env = make_env(session_home, tmp_path / "session-state")
     proc = run_wake(session_env, *count_command(session_memory, "memory_in_session"))
     assert proc.returncode == 0, (
-        "HERMES_HOME naming the wife's profile dir is that profile root: " + proc.stderr
+        "HERMES_HOME naming the agent's profile dir is that profile root: " + proc.stderr
     )
 
-    session_traversal = session_home / ".." / "isa" / "memories" / "MEMORY.md"
+    session_traversal = session_home / ".." / "other" / "memories" / "MEMORY.md"
     session_traversal_env = make_env(session_home, tmp_path / "session-traversal-state")
     proc = run_wake(session_traversal_env, *count_command(session_traversal, "session_traversal"))
     assert proc.returncode == 2
     assert "outside" in proc.stderr
-    assert not (tmp_path / "session-traversal-state" / "predicates" / "linda.yaml").exists()
+    assert not (tmp_path / "session-traversal-state" / "predicates" / "alice.yaml").exists()
 
     # the basename is not enough on its own: the parent must be a profiles/ directory.
-    stray_home = tmp_path / "not-profiles" / "linda"
+    stray_home = tmp_path / "not-profiles" / "alice"
     stray_memory = stray_home / "memories" / "MEMORY.md"
     stray_memory.parent.mkdir(parents=True)
     stray_memory.write_text("x", encoding="utf-8")

@@ -1,14 +1,31 @@
 # Changelog
 
+## v0.2.0 — 2026-12-23 — first public release
+
+Scrubbed and packaged for a general audience.
+
+- **Package layout.** Implementation moved to `hermes_wake/` (`observer.py`, `cli.py`); `bin/wake` and
+  `scripts/wake-observer.py` stay as checkout launchers at the same paths (a launchd job running the
+  checkout keeps working). `pyproject.toml` added (name `hermes-wake`, console scripts `wake` and
+  `wake-observer`, `requires-python >=3.11`, depends on PyYAML).
+- **URL allowlist is configuration**, not a hard-coded host: `WAKE_URL_ALLOWLIST` env (comma-separated
+  host:port; default `127.0.0.1:8892,localhost:8892`).
+- **Vocabulary.** `agent` throughout the code, docs and fixtures (state schema: `seats.yaml` key
+  `agent`, `wake-log.jsonl` field `agent`).
+- `scripts/wake-observer.plist` is a generic template (placeholder checkout path, /tmp logs; the TCC
+  launcher note is a comment only).
+- CI: pytest on Python 3.11–3.13 (ubuntu) + `plutil -lint` of the plist (macos); PyPI publish workflow
+  on `v*` tags.
+
 ## v0.1.0 — 2026-12-23 — Phase 1: observe mode
 
-First release. The host-level observer + wife-facing CLI, observe mode only (zero sends).
+First release. The host-level observer + agent-facing CLI, observe mode only (zero sends).
 
 - `bin/wake` CLI: `add`, `test`, `list`, `example`, `flag`, `disable`, `enable`, `cap`.
 - `scripts/wake-observer.py`: one tick per invocation (`--tick`); the closed four-type evaluator vocabulary
   (`mtime`, `json_field`, `endpoint_body`, `count_threshold`); edge-trigger marks; rolling cap
   (`would_suppress: cap`); heartbeat per tick; `wake-log.jsonl` decisions.
 - `scripts/wake-observer.plist`: launchd job `local.hermes.wake-observer`, StartInterval 60, launched
-  through `/usr/local/libexec/fleet-host` (TCC: a launchd agent cannot read `/Volumes/External`).
+  through a granted launcher (TCC: a launchd agent cannot read an external volume).
 - `scripts/test_wake.py`: 19-case pytest battery; 3 mutation arms killed.
 - Transparency: `HERMES_HOME` is the profile dir in a Hermes session — the profile root takes either form.
