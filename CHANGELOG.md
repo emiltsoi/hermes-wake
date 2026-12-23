@@ -2,6 +2,40 @@
 
 
 
+## v0.3.0 — 2026-12-23 — Phase 2: live W2S wakes (WO-20261223-6)
+
+A seat declared `mode: live` in `seats.yaml` is woken for real; observe seats and
+the whole Phase-1 path are unchanged (`marks.observe.json`, `would_wake`,
+`would_suppress`).
+
+- `hermes_wake/sender.py` (new): `send_wake(seat, message, door, task_id)` wraps
+  `handle_mesh_send` — `{"agent": <mesh_address>, "message", "action": "do",
+  "reply": "no", "session": <door>, "task_id"}` — binding `MESH_AGENT_NAME` +
+  `HERMES_HOME` per call and restoring both; `poll_receipt` does the same for
+  `handle_mesh_receipt`. Both are the injectable test seams.
+- Idle gate per seat: `query_gateway_control(<profile dir verbatim>, "active-work",
+  5.0)`; a unit blocks only when its `route`/`session` equals `agent:main:` +
+  `target_session` (profile config, global `~/.hermes/config.yaml` fallback) or the
+  named door's `session_map` value. Errors fail closed → `suppressed:busy`.
+- Send outcome: `wake` (cap-counted, mark advanced, `pending` list gains
+  `{"task_id","ts"}`) or `send_failed` (mark holds `attempt_task_id`; the retry
+  reuses it — `_seen_message_ids` dedupes on it, and a lost-response retry lands
+  the receiver's duplicate-`200` as a normal success). Suppressions log once per
+  arming per kind via the mark's `suppression_logged` set.
+- Receipts: one `handle_mesh_receipt` poll per outstanding wake per tick →
+  `wake-receipts.jsonl` on state change; drops at terminal or after 15 min
+  (`unknown`).
+- `seats.yaml` `mode` must be `observe|live|off` — anything else is an `error`
+  row + skipped seat. Declaration `door` now enforces the envelope token alphabet
+  `[A-Za-z0-9_.:-]{1,128}` at `wake add` and at tick validation.
+- Heartbeat: `fired` counts crossings for both modes (widens the Phase-1 observe
+  count to include flags-suppressed crossings); `sent` counts `wake` rows;
+  `errors` includes send/poll errors and bad modes.
+- `wake list` gains a first line `seat: <agent> — mode: <live|observe|off>`;
+  `--json` unchanged; `cap_status` counts `wake` rows for live seats.
+- `scripts/test_wake.py`: 23-case Phase-2 battery added (all sends through the
+  injectable seam — no real mesh).
+
 ## v0.2.2 — 2026-12-23 — fleet-runtime launcher (interpreter)
 
 launchd's `/usr/bin/python3` is Apple's SIP-locked 3.9.6 stub and cannot import `gateway` /

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Committed acceptance battery for proactive wake Phase 1.
+"""Committed acceptance battery for proactive wake Phase 1 + Phase 2.
 
 Run from the repository root with the fleet runtime:
 
@@ -9,7 +9,9 @@ Run from the repository root with the fleet runtime:
 
 Every test is black-box at the CLI/store boundary except the evaluator-specific
 URL cases, which monkeypatch fetch_url so the fixed allowlisted port is not a test
-dependency.
+dependency.  Phase-2 tests run the tick in-process so the injectable seams
+(sender.send_wake / sender.poll_receipt / observer.gateway_active_work) can be
+monkeypatched — the battery never sends a real mesh message.
 """
 
 from __future__ import annotations
@@ -969,3 +971,764 @@ def test_profile_path_rules(tmp_path):
     proc = run_wake(stray_env, *count_command(stray_memory, "memory_outside_profiles"))
     assert proc.returncode == 2
     assert "outside" in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 — live W2S wakes (WO-20261223-6, SPEC rev4)
+#
+# All live ticks run in-process via module_for_env + module.tick(); every send
+# goes through the injectable seams (sender.send_wake / sender.poll_receipt)
+# and the idle gate through observer.gateway_active_work — nothing touches the
+# mesh, the control socket or a real profile.
+# ---------------------------------------------------------------------------
+
+
+def live_seat(env, **over):
+    seat = {
+        "agent": "alice",
+        "profile_home": str(profile_dir(env)),
+        "mesh_address": "alice",
+        "mode": "live",
+    }
+    seat.update(over)
+    return seat
+
+
+def write_global_config(env, extra):
+    config = Path(env["HERMES_HOME"]) / "config.yaml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        yaml.safe_dump({"platforms": {"mesh": {"extra": extra}}}, sort_keys=False),
+        encoding="utf-8",
+    )
+
+
+def write_profile_config(env, extra):
+    config = profile_dir(env) / "config.yaml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        yaml.safe_dump({"platforms": {"mesh": {"extra": extra}}}, sort_keys=False),
+        encoding="utf-8",
+    )
+
+
+def prepare_live(monkeypatch, module, units=None, gate=None, send=None, poll=None):
+    """Bind the live seams for one in-process tick.
+
+    Returns {"send": [...], "poll": [...]} call recorders. `units` is the
+    active-work list the gate answers (or `gate` replaces the whole seam);
+    `send` / `poll` replace the default ok-send / absent-answer fakes.
+    """
+    if gate is not None:
+        monkeypatch.setattr(module, "gateway_active_work", gate)
+    else:
+        monkeypatch.setattr(module, "gateway_active_work", lambda profile_dir: (units or [], None))
+
+    sends = []
+
+    def fake_send(seat, message, door, task_id):
+        sends.append({"seat": dict(seat), "message": message, "door": door, "task_id": task_id})
+        if send is not None:
+            return send(seat, message, door, task_id)
+        return True, task_id, ""
+
+    monkeypatch.setattr(module.sender, "send_wake", fake_send)
+
+    polls = []
+
+    def fake_poll(seat, task_id):
+        polls.append({"seat": dict(seat), "task_id": task_id})
+        if poll is not None:
+            return poll(seat, task_id)
+        return {"answer": "absent"}
+
+    monkeypatch.setattr(module.sender, "poll_receipt", fake_poll)
+    return {"send": sends, "poll": polls}
+
+
+def live_marks(env):
+    path = state_dir(env) / "marks.json"
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def read_receipt_rows(env):
+    path = state_dir(env) / "wake-receipts.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def seed_log_row(env, **fields):
+    row = {
+        "ts": datetime.now().astimezone().isoformat(),
+        "agent": "alice",
+        "predicate": "memory",
+        "decision": "wake",
+        "evidence": "seeded",
+        "message_id": None,
+        "door": "main",
+        "would_suppress": None,
+    }
+    row.update(fields)
+    state_dir(env).mkdir(parents=True, exist_ok=True)
+    with (state_dir(env) / "wake-log.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\n")
+    return row
+
+
+def live_setup(env, monkeypatch, cap="1/7", **seams):
+    """Predicates + seats + global target_session + seams for a live alice."""
+    module = module_for_env(monkeypatch, env)
+    memory = memory_path(env)
+    memory.write_text("x" * 9, encoding="utf-8")
+    proc = add_count(env, memory, "memory", cap=cap, pct="0.8", limit="10")
+    assert_added(proc)
+    write_seats(env, [live_seat(env)])
+    write_global_config(env, {"target_session": "telegram:dm:7945905361"})
+    calls = prepare_live(monkeypatch, module, **seams)
+    return module, memory, calls
+
+
+def rearm(module, env, memory, under="x", over=None):
+    """Drive a count_threshold condition false then true again (two ticks)."""
+    memory.write_text(under, encoding="utf-8")
+    module.tick()
+    memory.write_text(over if over is not None else "x" * 9, encoding="utf-8")
+    module.tick()
+
+
+def test_live_send_once(monkeypatch, env):
+    module, _memory, calls = live_setup(env, monkeypatch)
+    heartbeat = module.tick()
+
+    assert len(calls["send"]) == 1
+    call = calls["send"][0]
+    assert call["seat"]["agent"] == "alice"
+    assert call["seat"]["mesh_address"] == "alice"
+    assert call["door"] == "main"
+    assert call["task_id"]
+
+    rows = read_log_rows(env)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["decision"] == "wake"
+    assert row["message_id"] == call["task_id"]
+    assert row["door"] == "main"
+    assert row["agent"] == "alice"
+    assert row["predicate"] == "memory"
+    assert heartbeat["sent"] == 1
+    assert heartbeat["fired"] == 1
+    assert heartbeat["errors"] == 0
+
+    mark = live_marks(env)["alice"]["memory"]
+    assert mark["armed"] is False, "a sent wake advances the edge-trigger mark"
+    assert mark["pending"] == [{"task_id": call["task_id"], "ts": row["ts"]}]
+
+    module.tick()
+    assert len(calls["send"]) == 1, "the disarmed predicate does not send again"
+
+
+def test_live_message_text(monkeypatch, env):
+    module, _memory, calls = live_setup(env, monkeypatch)
+    module.tick()
+    assert calls["send"][0]["message"] == (
+        "you have a turn: memory — ~/.hermes/fleet/state/wake/predicates/alice.yaml"
+    )
+
+
+def test_live_sends_session_always(monkeypatch, env):
+    module = module_for_env(monkeypatch, env)
+    seat = live_seat(env)
+    calls = []
+
+    def fake_mesh_send(args, profile_dir):
+        calls.append(args)
+        return {"task_id": args["task_id"], "status": "delivered"}
+
+    monkeypatch.setattr(module.sender, "_mesh_send", fake_mesh_send)
+    ok, _tid, _reason = module.sender.send_wake(seat, "msg", "main", "tid-main")
+    assert ok
+    ok, _tid, _reason = module.sender.send_wake(seat, "msg", "work", "tid-work")
+    assert ok
+    assert calls[0]["session"] == "main", "session=<door> is passed even for main"
+    assert calls[1]["session"] == "work"
+    for call in calls:
+        assert call["agent"] == "alice"
+        assert call["action"] == "do"
+        assert call["reply"] == "no"
+
+    # and the observer hands the declared door straight through to the adapter
+    memory = memory_path(env)
+    memory.write_text("x" * 9, encoding="utf-8")
+    proc = run_wake(
+        env,
+        "add",
+        "work",
+        "--type",
+        "count_threshold",
+        "--path",
+        memory,
+        "--measure",
+        "chars",
+        "--limit",
+        "10",
+        "--pct",
+        "0.8",
+        "--cap",
+        "1/7",
+        "--door",
+        "work",
+        "--do",
+        "inspect work",
+    )
+    assert_added(proc)
+    write_seats(env, [live_seat(env)])
+    write_profile_config(env, {"session_map": {"work": "telegram:group:-42"}})
+    sends = prepare_live(monkeypatch, module)
+    module.tick()
+    assert [call["door"] for call in sends["send"]] == ["work"]
+
+
+def test_idle_gate_busy(monkeypatch, env):
+    module, _memory, calls = live_setup(
+        env,
+        monkeypatch,
+        units=[{"kind": "chat", "session": "agent:main:telegram:dm:7945905361"}],
+    )
+    heartbeat = module.tick()
+
+    assert calls["send"] == []
+    rows = read_log_rows(env)
+    assert len(rows) == 1
+    assert rows[0]["decision"] == "suppressed:busy"
+    assert heartbeat["sent"] == 0
+    assert heartbeat["fired"] == 1, "a suppressed crossing still counts as fired"
+
+    mark = live_marks(env)["alice"]["memory"]
+    assert mark.get("armed", True) is True, "a suppression does not advance the mark"
+    assert mark["suppression_logged"] == ["suppressed:busy"]
+
+    module.tick()
+    assert len(read_log_rows(env)) == 1, "a suppression is logged once per arming"
+
+
+def test_idle_gate_sessionless_never_blocks(monkeypatch, env):
+    module, _memory, calls = live_setup(
+        env,
+        monkeypatch,
+        units=[{"kind": "cron"}, {"kind": "api"}, {"kind": "deferred"}],
+    )
+    module.tick()
+    assert len(calls["send"]) == 1
+    assert read_log_rows(env)[-1]["decision"] == "wake"
+
+
+def test_idle_gate_fail_closed(monkeypatch, env):
+    module, memory, calls = live_setup(
+        env,
+        monkeypatch,
+        gate=lambda profile_dir: (None, "control socket timed out"),
+    )
+    module.tick()
+    assert calls["send"] == []
+    rows = read_log_rows(env)
+    assert len(rows) == 1
+    assert rows[0]["decision"] == "suppressed:busy"
+    assert "gate unavailable" in rows[0]["evidence"]
+
+    def raising_gate(profile_dir):
+        raise OSError("socket missing")
+
+    monkeypatch.setattr(module, "gateway_active_work", raising_gate)
+    rearm(module, env, memory)
+    rows = read_log_rows(env)
+    busy = [row for row in rows if row["decision"] == "suppressed:busy"]
+    assert len(busy) == 2, "a raising gate seam fails closed too"
+    assert calls["send"] == []
+
+
+def test_idle_gate_key_from_config(monkeypatch, env):
+    module, memory, calls = live_setup(env, monkeypatch, cap="3/7")
+    write_profile_config(env, {"target_session": "telegram:dm:SPECIAL"})
+
+    monkeypatch.setattr(
+        module,
+        "gateway_active_work",
+        lambda profile_dir: ([{"kind": "chat", "session": "agent:main:telegram:dm:SPECIAL"}], None),
+    )
+    module.tick()
+    assert calls["send"] == []
+    assert read_log_rows(env)[-1]["decision"] == "suppressed:busy"
+
+    monkeypatch.setattr(
+        module,
+        "gateway_active_work",
+        lambda profile_dir: ([{"kind": "chat", "session": "agent:main:telegram:dm:OTHER"}], None),
+    )
+    rearm(module, env, memory)
+    assert len(calls["send"]) == 1, "a unit holding another session's key does not block"
+
+    write_profile_config(env, {})
+    monkeypatch.setattr(
+        module,
+        "gateway_active_work",
+        lambda profile_dir: ([{"kind": "chat", "session": "agent:main:telegram:dm:7945905361"}], None),
+    )
+    rearm(module, env, memory)
+    assert read_log_rows(env)[-1]["decision"] == "suppressed:busy", (
+        "profile without target_session falls back to the global config"
+    )
+
+
+def test_door_unmapped_no_fallback(monkeypatch, env):
+    module = module_for_env(monkeypatch, env)
+    memory = memory_path(env)
+    memory.write_text("x" * 9, encoding="utf-8")
+    proc = run_wake(
+        env,
+        "add",
+        "work",
+        "--type",
+        "count_threshold",
+        "--path",
+        memory,
+        "--measure",
+        "chars",
+        "--limit",
+        "10",
+        "--pct",
+        "0.8",
+        "--cap",
+        "1/7",
+        "--door",
+        "work",
+        "--do",
+        "inspect work",
+    )
+    assert_added(proc)
+    proc = add_count(env, memory, "memory", cap="1/7", pct="0.8", limit="10")
+    assert_added(proc)
+    write_seats(env, [live_seat(env)])
+    write_global_config(env, {"target_session": "telegram:dm:7945905361"})
+    write_profile_config(
+        env,
+        {
+            "target_session": "telegram:dm:7945905361",
+            "session_map": {"main": "telegram:dm:999"},
+        },
+    )
+    calls = prepare_live(
+        monkeypatch,
+        module,
+        units=[{"kind": "chat", "session": "agent:main:telegram:dm:999"}],
+    )
+    module.tick()
+
+    rows = read_log_rows(env)
+    by_predicate = {row["predicate"]: row["decision"] for row in rows}
+    assert by_predicate["work"] == "suppressed:door-unmapped"
+    assert by_predicate["memory"] == "wake", (
+        "door 'main' resolves target_session — never the session_map's 'main' entry"
+    )
+    assert len(calls["send"]) == 1
+    assert calls["send"][0]["door"] == "main"
+
+
+def test_send_failed_retries(monkeypatch, env):
+    attempts = []
+
+    def flaky(seat, message, door, task_id):
+        attempts.append(task_id)
+        if len(attempts) == 1:
+            return False, task_id, "E-BUSY endpoint refused"
+        return True, task_id, ""
+
+    module, _memory, calls = live_setup(env, monkeypatch, send=flaky)
+    heartbeat = module.tick()
+    rows = read_log_rows(env)
+    assert len(rows) == 1
+    assert rows[0]["decision"] == "send_failed"
+    assert "E-BUSY endpoint refused" in rows[0]["evidence"]
+    assert heartbeat["errors"] == 1
+    mark = live_marks(env)["alice"]["memory"]
+    assert mark.get("armed", True) is True, "a send_failed does not advance the mark"
+    assert mark["attempt_task_id"] == calls["send"][0]["task_id"], (
+        "the mark holds the minted task_id so the retry reuses it"
+    )
+
+    heartbeat = module.tick()
+    rows = read_log_rows(env)
+    assert len(rows) == 2
+    assert rows[-1]["decision"] == "wake", "the next tick sends again"
+    assert heartbeat["sent"] == 1
+
+
+def test_cap_counts_wake_rows_only(monkeypatch, env):
+    seed_log_row(env, decision="would_wake")
+    seed_log_row(env, decision="send_failed")
+    module, memory, calls = live_setup(env, monkeypatch, cap="1/7")
+    module.tick()
+    assert len(calls["send"]) == 1, "would_wake and send_failed rows do not consume the live cap"
+    assert read_log_rows(env)[-1]["decision"] == "wake"
+
+    rearm(module, env, memory)
+    rows = read_log_rows(env)
+    assert rows[-1]["decision"] == "suppressed:cap", "the wake row itself does count"
+    assert len(calls["send"]) == 1
+
+
+def test_receipt_poll_terminal(monkeypatch, env):
+    module, _memory, calls = live_setup(env, monkeypatch)
+    module.tick()
+    task_id = calls["send"][0]["task_id"]
+
+    answers = [
+        {"answer": "state", "state": "delivered", "session": "agent:main:telegram:dm:7945905361", "ambiguous": False},
+        {"answer": "state", "state": "turn_started", "session": "agent:main:telegram:dm:7945905361", "ambiguous": False},
+        {"answer": "state", "state": "turn_completed", "session": "agent:main:telegram:dm:7945905361", "ambiguous": False},
+    ]
+
+    def fake_poll(seat, task_id):
+        calls["poll"].append(task_id)
+        return answers.pop(0)
+
+    monkeypatch.setattr(module.sender, "poll_receipt", fake_poll)
+    for _ in range(3):
+        module.tick()
+
+    rows = read_receipt_rows(env)
+    assert [row["state"] for row in rows] == ["delivered", "turn_started", "turn_completed"]
+    for row in rows:
+        assert row["message_id"] == task_id
+        assert row["agent"] == "alice"
+        assert row["predicate"] == "memory"
+        assert row["session"] == "agent:main:telegram:dm:7945905361"
+        assert row["ambiguous"] is False
+
+    assert live_marks(env)["alice"]["memory"]["pending"] == [], "terminal drops the entry"
+    module.tick()
+    assert calls["poll"].count(task_id) == 3, "polling stops at the terminal state"
+
+
+def test_receipt_poll_unknown_after_T(monkeypatch, env):
+    module, _memory, calls = live_setup(env, monkeypatch)
+    t0 = datetime.now().astimezone()
+    module.tick(now=t0)
+    task_id = calls["send"][0]["task_id"]
+
+    module.tick(now=t0 + timedelta(minutes=16))
+    rows = read_receipt_rows(env)
+    assert len(rows) == 1
+    assert rows[0]["state"] == "unknown"
+    assert rows[0]["message_id"] == task_id
+    assert calls["poll"] == [], "an entry past T expires without another poll"
+    assert live_marks(env)["alice"]["memory"]["pending"] == []
+
+
+def test_live_edge_no_refire(monkeypatch, env):
+    module, memory, calls = live_setup(env, monkeypatch, cap="3/7")
+    module.tick()
+    assert len(calls["send"]) == 1
+
+    module.tick()
+    assert len(calls["send"]) == 1, "staying above the threshold does not re-fire"
+
+    memory.write_text("x", encoding="utf-8")
+    module.tick()
+    assert len(calls["send"]) == 1
+
+    memory.write_text("x" * 9, encoding="utf-8")
+    module.tick()
+    assert len(calls["send"]) == 2, "the next crossing after re-arming sends again"
+    assert [row["decision"] for row in read_log_rows(env)] == ["wake", "wake"]
+    assert len(live_marks(env)["alice"]["memory"]["pending"]) == 2
+
+
+def test_observe_unchanged_no_send(monkeypatch, env):
+    """AC-14's leg hooks the injectable seam sender.send_wake — an observe seat
+    must never reach it, however the live branch changes (gate 2 note). The gate
+    path is held fully open so a mutant that drops the mode check DOES reach the
+    seam (and goes red)."""
+    module = module_for_env(monkeypatch, env)
+    memory = memory_path(env)
+    memory.write_text("x" * 9, encoding="utf-8")
+    proc = add_count(env, memory, "memory", cap="1/7", pct="0.8", limit="10")
+    assert_added(proc)
+    write_seats(env)
+    write_global_config(env, {"target_session": "telegram:dm:7945905361"})
+
+    sends = []
+    polls = []
+    monkeypatch.setattr(
+        module.sender, "send_wake", lambda *a, **k: sends.append((a, k)) or (True, "x", "")
+    )
+    monkeypatch.setattr(
+        module.sender, "poll_receipt", lambda *a, **k: polls.append((a, k)) or {"answer": "absent"}
+    )
+    monkeypatch.setattr(module, "gateway_active_work", lambda profile_dir: ([], None))
+    heartbeat = module.tick()
+
+    assert sends == []
+    assert polls == []
+    rows = read_log_rows(env)
+    assert len(rows) == 1
+    assert rows[0]["decision"] == "would_wake"
+    assert rows[0]["message_id"] is None
+    assert heartbeat["sent"] == 0
+    assert (state_dir(env) / "marks.observe.json").exists()
+
+
+def test_heartbeat_live_counters(monkeypatch, env):
+    module, memory, calls = live_setup(env, monkeypatch, cap="3/7")
+    heartbeat = module.tick()
+    assert heartbeat["sent"] == 1, "one wake row was written this tick"
+    assert heartbeat["fired"] == 1
+
+    heartbeat = module.tick()
+    assert heartbeat["sent"] == 0
+    assert heartbeat["fired"] == 0, "no crossing this tick"
+
+    memory.write_text("x", encoding="utf-8")
+    module.tick()
+    memory.write_text("x" * 9, encoding="utf-8")
+    monkeypatch.setattr(
+        module,
+        "gateway_active_work",
+        lambda profile_dir: ([{"kind": "chat", "session": "agent:main:telegram:dm:7945905361"}], None),
+    )
+    heartbeat = module.tick()
+    assert heartbeat["fired"] == 1, "a suppressed crossing still counts"
+    assert heartbeat["sent"] == 0, "a suppressed tick writes no wake row"
+
+
+def test_seat_mode_validation(monkeypatch, env):
+    module = module_for_env(monkeypatch, env)
+    memory = memory_path(env)
+    memory.write_text("x" * 9, encoding="utf-8")
+    proc = add_count(env, memory, "memory", cap="1/7", pct="0.8", limit="10")
+    assert_added(proc)
+    write_seats(env, [live_seat(env, mode="Live")])
+    calls = prepare_live(monkeypatch, module)
+
+    heartbeat = module.tick()
+    rows = read_log_rows(env)
+    assert len(rows) == 1
+    assert rows[0]["decision"] == "error"
+    assert "seat alice mode 'Live' not one of observe|live|off" in rows[0]["evidence"]
+    assert heartbeat["errors"] == 1
+    assert heartbeat["seats"] == 0, "the bad-mode seat does not count as a seat that ran"
+    assert calls["send"] == [], "the bad-mode seat was skipped before any send"
+
+
+def test_gate_route_match(monkeypatch, env):
+    module, memory, calls = live_setup(
+        env,
+        monkeypatch,
+        units=[
+            {"kind": "session", "session": "sess-abc", "route": "agent:main:telegram:dm:7945905361"}
+        ],
+    )
+    module.tick()
+    assert calls["send"] == []
+    assert read_log_rows(env)[-1]["decision"] == "suppressed:busy"
+
+    monkeypatch.setattr(
+        module,
+        "gateway_active_work",
+        lambda profile_dir: ([{"kind": "managed"}], None),
+    )
+    rearm(module, env, memory)
+    assert len(calls["send"]) == 1, "a managed unit carries neither field and does not block"
+
+
+def test_retry_reuses_task_id(monkeypatch, env):
+    module, _memory, calls = live_setup(
+        env, monkeypatch, send=lambda seat, message, door, task_id: (False, task_id, "endpoint down")
+    )
+    module.tick()
+    assert read_log_rows(env)[-1]["decision"] == "send_failed"
+
+    monkeypatch.setattr(
+        module.sender,
+        "send_wake",
+        lambda seat, message, door, task_id: calls["send"].append(
+            {"seat": dict(seat), "message": message, "door": door, "task_id": task_id}
+        )
+        or (True, task_id, ""),
+    )
+    module.tick()
+    assert read_log_rows(env)[-1]["decision"] == "wake"
+    first, second = calls["send"][0]["task_id"], calls["send"][1]["task_id"]
+    assert first == second, "the retry passes the fire's minted task_id verbatim"
+
+    pending = live_marks(env)["alice"]["memory"]["pending"]
+    assert pending == [{"task_id": first, "ts": read_log_rows(env)[-1]["ts"]}], (
+        "one pending entry per fire"
+    )
+
+
+def test_send_env_binding(monkeypatch, env):
+    module = module_for_env(monkeypatch, env)
+    seat = live_seat(env)
+    seen = {}
+
+    def fake_mesh_send(args, profile_dir):
+        seen["HERMES_HOME"] = os.environ.get("HERMES_HOME")
+        seen["MESH_AGENT_NAME"] = os.environ.get("MESH_AGENT_NAME")
+        seen["profile_dir_arg"] = str(profile_dir)
+        return {"task_id": args["task_id"], "status": "delivered"}
+
+    monkeypatch.setattr(module.sender, "_mesh_send", fake_mesh_send)
+    monkeypatch.delenv("MESH_AGENT_NAME", raising=False)
+    ok, task_id, reason = module.sender.send_wake(seat, "you have a turn: x", "main", "tid-25")
+    assert (ok, task_id, reason) == (True, "tid-25", "")
+    assert seen["HERMES_HOME"] == str(profile_dir(env)), "HERMES_HOME binds the seat profile dir verbatim"
+    assert seen["MESH_AGENT_NAME"] == "alice"
+    assert seen["profile_dir_arg"] == str(profile_dir(env))
+    assert os.environ.get("MESH_AGENT_NAME") is None, "MESH_AGENT_NAME is restored (was unset)"
+    assert os.environ.get("HERMES_HOME") == env["HERMES_HOME"], "HERMES_HOME is restored"
+
+    monkeypatch.setenv("MESH_AGENT_NAME", "preset")
+    ok, _tid, _reason = module.sender.send_wake(seat, "m", "main", "tid-26")
+    assert ok
+    assert os.environ.get("MESH_AGENT_NAME") == "preset", "a pre-set value is restored too"
+
+
+def test_door_alphabet_refused(env):
+    memory = memory_path(env)
+    memory.write_text("x", encoding="utf-8")
+    for bad_door in ("bad door", "slash/door", "x" * 129):
+        proc = run_wake(
+            env,
+            "add",
+            "bad_door",
+            "--type",
+            "count_threshold",
+            "--path",
+            memory,
+            "--measure",
+            "chars",
+            "--limit",
+            "10",
+            "--pct",
+            "0.8",
+            "--cap",
+            "1/7",
+            "--door",
+            bad_door,
+            "--do",
+            "inspect",
+        )
+        assert proc.returncode == 2, bad_door + ": " + proc.stdout
+        assert "door" in proc.stderr
+    assert not predicates_file(env).exists(), "a refused door saves nothing"
+
+    proc = run_wake(
+        env,
+        "add",
+        "ok_door",
+        "--type",
+        "count_threshold",
+        "--path",
+        memory,
+        "--measure",
+        "chars",
+        "--limit",
+        "10",
+        "--pct",
+        "0.8",
+        "--cap",
+        "1/7",
+        "--door",
+        "work-room_1:2.3",
+        "--do",
+        "inspect",
+    )
+    assert_added(proc)
+
+
+def test_pending_list_survives_refire(monkeypatch, env):
+    module, memory, calls = live_setup(env, monkeypatch, cap="3/7")
+    module.tick()
+    first = calls["send"][0]["task_id"]
+    assert live_marks(env)["alice"]["memory"]["pending"] == [
+        {"task_id": first, "ts": read_log_rows(env)[-1]["ts"]}
+    ]
+
+    rearm(module, env, memory)
+    assert len(calls["send"]) == 2
+    second = calls["send"][1]["task_id"]
+    pending = live_marks(env)["alice"]["memory"]["pending"]
+    assert [entry["task_id"] for entry in pending] == [first, second], (
+        "a re-fire while the earlier receipt still polls appends a second entry"
+    )
+
+    polled = []
+
+    def fake_poll(seat, task_id):
+        polled.append(task_id)
+        if task_id == first:
+            return {"answer": "state", "state": "turn_completed", "session": "s", "ambiguous": False}
+        return {"answer": "state", "state": "delivered", "session": "s", "ambiguous": False}
+
+    monkeypatch.setattr(module.sender, "poll_receipt", fake_poll)
+    module.tick()
+
+    assert first in polled and second in polled, "the poll walks every entry — no orphan"
+    rows = read_receipt_rows(env)
+    by_id = {row["message_id"]: row["state"] for row in rows}
+    assert by_id[first] == "turn_completed"
+    assert by_id[second] == "delivered"
+    pending = live_marks(env)["alice"]["memory"]["pending"]
+    assert [entry["task_id"] for entry in pending] == [second], (
+        "the terminal entry is removed; the still-running one keeps polling"
+    )
+
+
+def test_wake_list_seat_mode_line(env):
+    listed = run_wake(env, "list")
+    assert listed.returncode == 0, listed.stderr
+    assert listed.stdout.splitlines()[0] == "seat: alice — mode: off", (
+        "a seat absent from seats.yaml defaults to off"
+    )
+
+    memory = memory_path(env)
+    memory.write_text("x", encoding="utf-8")
+    proc = add_count(env, memory, "memory", cap="1/7")
+    assert_added(proc)
+
+    write_seats(env)
+    listed = run_wake(env, "list")
+    assert listed.stdout.splitlines()[0] == "seat: alice — mode: observe"
+
+    write_seats(env, [live_seat(env)])
+    listed = run_wake(env, "list")
+    assert listed.stdout.splitlines()[0] == "seat: alice — mode: live"
+
+
+def test_seat_profile_dir_default(monkeypatch, env):
+    """The profile-home fallback resolves <home>/profiles/<agent> for every
+    HERMES_HOME shape — including HERMES_HOME already being a profile dir."""
+    module = module_for_env(monkeypatch, env)
+    home = Path(env["HERMES_HOME"])
+    seat = {"agent": "isa", "mesh_address": "isa"}
+
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    assert module.sender.seat_profile_dir(seat) == Path.home() / ".hermes" / "profiles" / "isa"
+
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    assert module.sender.seat_profile_dir(seat) == home / "profiles" / "isa"
+
+    monkeypatch.setenv("HERMES_HOME", str(home / "profiles" / "linda"))
+    assert module.sender.seat_profile_dir(seat) == home / "profiles" / "isa", (
+        "a profile-dir HERMES_HOME anchors at profiles/, not inside the profile"
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(home / "profiles"))
+    assert module.sender.seat_profile_dir(seat) == home / "profiles" / "isa"
+
+    assert module.sender.seat_profile_dir(
+        {"agent": "isa", "profile_home": "/tmp/custom-home"}
+    ) == Path("/tmp/custom-home"), "profile_home passes verbatim"

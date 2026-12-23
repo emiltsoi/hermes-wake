@@ -1,11 +1,12 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
-"""Proactive-wake observer, Phase 1 — observe mode only.
+"""Proactive-wake observer — observe + live modes.
 
 One invocation of ``--tick`` evaluates the seats named in seats.yaml whose mode is
-``observe``.  It writes would_wake decisions, never sends anything, and keeps its
-edge-trigger state in marks.observe.json.  The CLI in fleet/bin/wake imports this
-file so `wake test` and the observer run the same evaluator functions.
+``observe`` or ``live``.  Observe seats write would_wake decisions and keep their
+edge-trigger state in marks.observe.json; live seats gate (idle → door → send)
+and keep theirs in marks.json.  The CLI in fleet/bin/wake imports this file so
+`wake test` and the observer run the same evaluator functions.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -24,15 +26,23 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import yaml
 
+from . import sender
+
 TYPE_NAMES = ("mtime", "json_field", "endpoint_body", "count_threshold")
 TYPE_LIST_TEXT = "mtime | json_field | endpoint_body | count_threshold"
 FLAG_REASONS = ("stale", "meaningless", "wrong-door", "too-often")
 DEFAULT_URL_ALLOWLIST = "127.0.0.1:8892,localhost:8892"
+# A declaration `door` is sent as the envelope `session` token — it must satisfy
+# the mesh envelope token alphabet (mesh_core.envelope._ENVELOPE_TOKEN_RE).
+DOOR_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+RECEIPT_TERMINAL_STATES = frozenset(("turn_completed", "turn_aborted"))
+RECEIPT_MAX_AGE = timedelta(minutes=15)
 
 
 def allowed_url_netlocs():
@@ -347,8 +357,10 @@ def validate_declaration(decl_id, decl, agent):
         errors.append("kind %r is invalid: use W2S or W2H — example: --kind W2S" % (kind,))
 
     door = decl.get("door", "main")
-    if not isinstance(door, str) or not door or "\n" in door or "\r" in door:
-        errors.append("door %r is invalid: use a one-line door name — example: --door main" % (door,))
+    if not isinstance(door, str) or not DOOR_TOKEN_RE.match(door):
+        errors.append(
+            "door %r is invalid: a door name must match [A-Za-z0-9_.:-]{1,128} — example: --door main" % (door,)
+        )
 
     do = decl.get("do")
     if not isinstance(do, str) or not do.strip() or "\n" in do or "\r" in do:
@@ -733,14 +745,22 @@ def observe_marks_path(root):
     return Path(root) / "marks.observe.json"
 
 
-def append_decision(root, ts, agent, predicate, decision, evidence, door, would_suppress=None):
+def live_marks_path(root):
+    return Path(root) / "marks.json"
+
+
+def wake_receipts_path(root):
+    return Path(root) / "wake-receipts.jsonl"
+
+
+def append_decision(root, ts, agent, predicate, decision, evidence, door, would_suppress=None, message_id=None):
     row = {
         "ts": ts,
         "agent": agent,
         "predicate": predicate,
         "decision": decision,
         "evidence": evidence,
-        "message_id": None,
+        "message_id": message_id,
         "door": door,
         "would_suppress": would_suppress,
     }
@@ -748,7 +768,7 @@ def append_decision(root, ts, agent, predicate, decision, evidence, door, would_
     return row
 
 
-def cap_status(root, agent, predicate, cap, now=None):
+def cap_status(root, agent, predicate, cap, now=None, decision="would_wake"):
     now = now or now_local()
     count = cap.get("count") if isinstance(cap, dict) else None
     days = cap.get("days") if isinstance(cap, dict) else None
@@ -759,7 +779,7 @@ def cap_status(root, agent, predicate, cap, now=None):
     for row in iter_jsonl(wake_log_path(root)) or ():
         if row.get("agent") != agent or row.get("predicate") != predicate:
             continue
-        if row.get("decision") != "would_wake":
+        if row.get("decision") != decision:
             continue
         ts = parse_timestamp(row.get("ts"))
         if ts is not None and ts >= cutoff:
@@ -903,8 +923,259 @@ def _raw_door(raw):
     return "main"
 
 
+def seat_mode_for(root, agent):
+    """The caller's declared seat mode (``off`` when the seat isn't in seats.yaml)."""
+    for seat in load_seats(root):
+        if seat.get("agent") == agent:
+            mode = seat.get("mode")
+            return mode if isinstance(mode, str) else "off"
+    return "off"
+
+
+# --- live mode: door resolution, idle gate, send, receipts ----------------------
+#
+# Door → session (SPEC §2.1.5): `door: "main"` resolves through the seat
+# profile's platforms.mesh.extra.target_session (the shared global
+# ~/.hermes/config.yaml is the fallback); a named door resolves through
+# platforms.mesh.extra.session_map (a seat-level session_map in seats.yaml
+# overrides when present). `main` is reserved — never looked up in session_map.
+
+
+def _config_mesh_extra(config_path):
+    try:
+        data = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    platforms = data.get("platforms")
+    mesh = platforms.get("mesh") if isinstance(platforms, dict) else None
+    extra = mesh.get("extra") if isinstance(mesh, dict) else None
+    return extra if isinstance(extra, dict) else {}
+
+
+def seat_target_session(profile_dir):
+    home = hermes_home_path()
+    if home.parent.name == "profiles":
+        home = home.parent.parent
+    for config_path in (Path(profile_dir) / "config.yaml", home / "config.yaml"):
+        target = _config_mesh_extra(config_path).get("target_session")
+        if isinstance(target, str) and target.strip():
+            return target.strip()
+    return None
+
+
+def seat_session_map(seat, profile_dir):
+    override = seat.get("session_map") if isinstance(seat, dict) else None
+    if isinstance(override, dict) and override:
+        return override
+    mapping = _config_mesh_extra(Path(profile_dir) / "config.yaml").get("session_map")
+    return mapping if isinstance(mapping, dict) else {}
+
+
+def seat_gate_key(seat, profile_dir, door):
+    """(key, error) — the full `agent:main:<platform:chat_type:chat_id>` session
+    key the gate compares against a unit's `route`/`session`."""
+    if door == "main":
+        target = seat_target_session(profile_dir)
+        if target is None:
+            return None, "door 'main' unresolved: no target_session in profile or global config"
+        return "agent:main:" + target, None
+    value = seat_session_map(seat, profile_dir).get(door)
+    if not isinstance(value, str) or not value.strip():
+        return None, "door %r is not in the seat's session_map" % (door,)
+    return "agent:main:" + value.strip(), None
+
+
+def gateway_active_work(profile_dir):
+    """(units, error) — the seat gateway's active-work units over the control
+    socket; (None, reason) on any failure so the caller can fail-closed."""
+    try:
+        sender.ensure_live_import_paths(profile_dir)
+        from gateway.control_socket import query_gateway_control
+    except Exception as exc:  # unreachable gate is a suppression, not a crash
+        return None, str(exc)
+    try:
+        answer = query_gateway_control(Path(profile_dir), "active-work", timeout=5.0)
+    except Exception as exc:  # timeout/socket errors land here too
+        return None, str(exc)
+    if not isinstance(answer, dict) or not isinstance(answer.get("active_work"), list):
+        return None, "no active_work answer"
+    return answer["active_work"], None
+
+
+def gate_blocks(units, gate_key):
+    """A unit blocks the wake only when its `route` (or `session`) equals the
+    resolved key — sessionless units (cron/api/deferred) and `managed` units
+    (which have no route) never block."""
+    return any(
+        unit.get("route") == gate_key or unit.get("session") == gate_key
+        for unit in units
+        if isinstance(unit, dict)
+    )
+
+
+def append_receipt(root, ts, agent, predicate, message_id, state, session, ambiguous):
+    row = {
+        "ts": ts,
+        "message_id": message_id,
+        "agent": agent,
+        "predicate": predicate,
+        "state": state,
+        "session": session,
+        "ambiguous": ambiguous,
+    }
+    append_jsonl(wake_receipts_path(root), row)
+    return row
+
+
+def last_receipt_state(root, message_id):
+    state = None
+    for row in iter_jsonl(wake_receipts_path(root)):
+        if row.get("message_id") == message_id:
+            state = row.get("state")
+    return state
+
+
+def poll_seat_pending(root, seat, marks, ts, now):
+    """One poll per outstanding wake this tick (§2.1.9). Walks the seat's live
+    marks' `pending` lists — appends to wake-receipts.jsonl on state change,
+    drops entries at a terminal state or after T = 15 min (one `unknown`
+    row). Returns the poll error count for this tick's heartbeat."""
+    agent = seat["agent"]
+    errors = 0
+    agent_marks = marks.get(agent)
+    if not isinstance(agent_marks, dict):
+        return 0
+    for decl_id, mark in agent_marks.items():
+        if not isinstance(mark, dict):
+            continue
+        pending = mark.get("pending")
+        if not isinstance(pending, list) or not pending:
+            continue
+        keep = []
+        for entry in pending:
+            if not isinstance(entry, dict) or not entry.get("task_id"):
+                continue
+            anchor = parse_timestamp(entry.get("ts"))
+            if anchor is not None and anchor.tzinfo is None:
+                anchor = anchor.astimezone()
+            if anchor is None or now - anchor > RECEIPT_MAX_AGE:
+                append_receipt(root, ts, agent, decl_id, entry["task_id"], "unknown", None, False)
+                continue
+            try:
+                answer = sender.poll_receipt(seat, entry["task_id"])
+            except Exception:  # a poll seam that raises counts once and retries
+                errors += 1
+                keep.append(entry)
+                continue
+            if not isinstance(answer, dict) or answer.get("error") is not None:
+                errors += 1
+                keep.append(entry)
+                continue
+            if answer.get("answer") == "state":
+                state = answer.get("state")
+                if state != last_receipt_state(root, entry["task_id"]):
+                    append_receipt(
+                        root, ts, agent, decl_id, entry["task_id"], state,
+                        answer.get("session"), bool(answer.get("ambiguous")),
+                    )
+                if state in RECEIPT_TERMINAL_STATES:
+                    continue
+            keep.append(entry)
+        mark["pending"] = keep
+    return errors
+
+
+def _suppression_logged(mark):
+    logged = mark.get("suppression_logged")
+    if isinstance(logged, str):
+        return {logged}
+    if isinstance(logged, (list, set, frozenset)):
+        return {item for item in logged if isinstance(item, str)}
+    return set()
+
+
+def live_fire(root, ts, now, seat, decl_id, decl, result):
+    """Handle a triggered live evaluation (§2.1.4–§2.1.8).
+
+    flags → cap → door → idle gate → send. Returns (final_mark, sent, errors):
+    suppressed kinds log once per arming through the mark's `suppression_logged`
+    set; send_failed logs once per arming too but holds the minted task_id in
+    `attempt_task_id` so the retry reuses it; a successful send advances the
+    evaluator mark and appends one `pending` entry for the receipt poll.
+    """
+    agent = seat["agent"]
+    door = decl.get("door", "main")
+    evidence = result.get("evidence", "")
+    mark = copy.deepcopy(result.get("mark_before", {}))
+    mark["type"] = decl.get("type")
+    logged = _suppression_logged(mark)
+
+    decision = None
+    if meaningless_flag_count(root, agent, decl_id, decl) >= 3:
+        decision = "suppressed:flags"
+    else:
+        cap = cap_status(root, agent, decl_id, decl.get("cap"), now, decision="wake")
+        if _is_int(cap.get("count")) and cap["used"] >= cap["count"]:
+            decision = "suppressed:cap"
+            evidence = "%s — cap %d/%d in %dd" % (evidence, cap["used"], cap["count"], cap["days"])
+        else:
+            profile_dir = sender.seat_profile_dir(seat)
+            gate_key, door_error = seat_gate_key(seat, profile_dir, door)
+            if door_error:
+                decision = "suppressed:door-unmapped"
+                evidence = "%s — %s" % (evidence, door_error)
+            else:
+                try:
+                    units, gate_error = gateway_active_work(profile_dir)
+                except Exception as exc:  # a gate seam that raises fails closed
+                    units, gate_error = None, str(exc)
+                if gate_error is not None or not isinstance(units, list):
+                    decision = "suppressed:busy"
+                    evidence = "%s — gate unavailable: %s" % (evidence, gate_error or "no active_work answer")
+                elif gate_blocks(units, gate_key):
+                    decision = "suppressed:busy"
+                    evidence = "%s — session busy: %s" % (evidence, gate_key)
+
+    if decision:
+        if decision not in logged:
+            append_decision(root, ts, agent, decl_id, decision, evidence, door)
+        logged.add(decision)
+        mark["suppression_logged"] = sorted(logged)
+        return mark, 0, 0
+
+    task_id = mark.get("attempt_task_id")
+    if not isinstance(task_id, str) or not task_id:
+        task_id = str(uuid.uuid4())
+    message = "you have a turn: %s — ~/.hermes/fleet/state/wake/predicates/%s.yaml" % (decl_id, agent)
+    try:
+        ok, sent_id, reason = sender.send_wake(seat, message, door, task_id)
+    except Exception as exc:  # an injected seam that raises is a send_failed
+        ok, sent_id, reason = False, task_id, str(exc)
+    if not ok:
+        mark["attempt_task_id"] = task_id
+        if "send_failed" not in logged:
+            append_decision(root, ts, agent, decl_id, "send_failed", "%s — send_failed: %s" % (evidence, reason), door)
+        logged.add("send_failed")
+        mark["suppression_logged"] = sorted(logged)
+        return mark, 0, 1
+
+    mark = copy.deepcopy(result.get("mark", {}))
+    mark["type"] = decl.get("type")
+    pending = mark.get("pending")
+    if not isinstance(pending, list):
+        pending = []
+    pending.append({"task_id": sent_id, "ts": ts})
+    mark["pending"] = pending
+    mark.pop("attempt_task_id", None)
+    mark.pop("suppression_logged", None)
+    append_decision(root, ts, agent, decl_id, "wake", evidence, door, message_id=sent_id)
+    return mark, 1, 0
+
+
 def tick(state_root=None, now=None):
-    """Run one observe tick. Returns the heartbeat counters written."""
+    """Run one tick across observe + live seats. Returns the heartbeat counters."""
     root = Path(state_root) if state_root is not None else state_root_path()
     now = now or now_local()
     ts = isoformat(now)
@@ -912,14 +1183,42 @@ def tick(state_root=None, now=None):
     predicates_dir(root).mkdir(parents=True, exist_ok=True)
 
     seats = load_seats(root)
-    observe_seats = [seat for seat in seats if seat.get("mode") == "observe" and isinstance(seat.get("agent"), str)]
-    marks = load_json_object(observe_marks_path(root))
+    observe_seats = []
+    live_seats = []
     errors = 0
+    for seat in seats:
+        agent = seat.get("agent")
+        if not isinstance(agent, str):
+            continue
+        mode = seat.get("mode")
+        if mode == "observe":
+            observe_seats.append(seat)
+        elif mode == "live":
+            live_seats.append(seat)
+        elif mode == "off":
+            continue
+        else:
+            append_decision(
+                root, ts, agent, "<seat>", "error",
+                "seat %s mode '%s' not one of observe|live|off" % (agent, mode), "main",
+            )
+            errors += 1
+    active_seats = observe_seats + live_seats
+
+    marks = load_json_object(observe_marks_path(root))
+    live_marks = load_json_object(live_marks_path(root))
+
+    # Receipt poll — outstanding wakes from previous ticks (§2.1.9); entries
+    # minted this tick aren't touched.
+    for seat in live_seats:
+        errors += poll_seat_pending(root, seat, live_marks, ts, now)
+
     fired = 0
+    sent = 0
     predicate_count = 0
     work_items = []
 
-    for seat in observe_seats:
+    for seat in active_seats:
         agent = seat.get("agent")
         path = predicates_file(root, agent)
         if not path.exists():
@@ -931,6 +1230,7 @@ def tick(state_root=None, now=None):
             errors += 1
             continue
 
+        seat_marks = live_marks if seat.get("mode") == "live" else marks
         for raw_id, raw_decl in data.get("predicates", {}).items():
             decl_id = str(raw_id)
             predicate_count += 1
@@ -951,22 +1251,22 @@ def tick(state_root=None, now=None):
             decl = normalized_declaration(raw_decl)
             if decl.get("enabled") is False:
                 continue
-            agent_marks = marks.get(agent) if isinstance(marks.get(agent), dict) else {}
-            work_items.append((agent, decl_id, decl, copy.deepcopy(agent_marks.get(decl_id, {}))))
+            agent_marks = seat_marks.get(agent) if isinstance(seat_marks.get(agent), dict) else {}
+            work_items.append((seat, decl_id, decl, copy.deepcopy(agent_marks.get(decl_id, {}))))
 
     results = {}
     if work_items:
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_TICK_WORKERS, len(work_items)))
         try:
             futures = []
-            for agent, decl_id, decl, mark in work_items:
+            for seat, decl_id, decl, mark in work_items:
                 futures.append(
-                    ((agent, decl_id), executor.submit(evaluate_declaration, decl_id, decl, agent, mark, False, now))
+                    ((seat["agent"], decl_id), executor.submit(evaluate_declaration, decl_id, decl, seat["agent"], mark, False, now))
                 )
             deadline = time.monotonic() + TICK_DEADLINE_S
             for key, future in futures:
                 agent, decl_id = key
-                item = next(item for item in work_items if (item[0], item[1]) == key)
+                item = next(item for item in work_items if (item[0]["agent"], item[1]) == key)
                 timeout = max(0.001, deadline - time.monotonic())
                 try:
                     results[key] = future.result(timeout=timeout)
@@ -979,58 +1279,72 @@ def tick(state_root=None, now=None):
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
-    for agent, decl_id, decl, _old_mark in work_items:
+    for seat, decl_id, decl, _old_mark in work_items:
+        agent = seat["agent"]
+        mode = seat.get("mode")
         result = results.get((agent, decl_id))
         if result is None:
             continue
         door = decl.get("door", "main")
-        final_mark = copy.deepcopy(result.get("mark", {}))
-        final_mark["type"] = decl.get("type")
+        seat_marks = live_marks if mode == "live" else marks
 
-        if result.get("decision") == "error":
-            append_decision(root, ts, agent, decl_id, "error", result.get("evidence", "error"), door)
-            errors += 1
-        elif result.get("triggered"):
-            suspended = meaningless_flag_count(root, agent, decl_id, decl) >= 3
-            if suspended:
-                final_mark = copy.deepcopy(result.get("mark_before", {}))
-                final_mark["type"] = decl.get("type")
-                already_logged = bool(final_mark.get("flags_suppression_logged"))
-                if not already_logged:
-                    append_decision(root, ts, agent, decl_id, "suppressed:flags", result.get("evidence", ""), door)
-                final_mark["flags_suppression_logged"] = True
-            else:
-                cap = cap_status(root, agent, decl_id, decl.get("cap"), now)
-                would_suppress = "cap" if cap.get("used", 0) >= cap.get("count", 1) else None
-                append_decision(
-                    root,
-                    ts,
-                    agent,
-                    decl_id,
-                    "would_wake",
-                    result.get("evidence", ""),
-                    door,
-                    would_suppress,
-                )
-                fired += 1
-                final_mark.pop("flags_suppression_logged", None)
+        if mode == "live" and result.get("triggered"):
+            fired += 1
+            final_mark, sent_inc, error_inc = live_fire(root, ts, now, seat, decl_id, decl, result)
+            sent += sent_inc
+            errors += error_inc
         else:
-            if not result.get("condition"):
-                final_mark.pop("flags_suppression_logged", None)
+            final_mark = copy.deepcopy(result.get("mark", {}))
+            final_mark["type"] = decl.get("type")
+
+            if result.get("decision") == "error":
+                append_decision(root, ts, agent, decl_id, "error", result.get("evidence", "error"), door)
+                errors += 1
+            elif result.get("triggered"):
+                fired += 1
+                suspended = meaningless_flag_count(root, agent, decl_id, decl) >= 3
+                if suspended:
+                    final_mark = copy.deepcopy(result.get("mark_before", {}))
+                    final_mark["type"] = decl.get("type")
+                    already_logged = bool(final_mark.get("flags_suppression_logged"))
+                    if not already_logged:
+                        append_decision(root, ts, agent, decl_id, "suppressed:flags", result.get("evidence", ""), door)
+                    final_mark["flags_suppression_logged"] = True
+                else:
+                    cap = cap_status(root, agent, decl_id, decl.get("cap"), now)
+                    would_suppress = "cap" if cap.get("used", 0) >= cap.get("count", 1) else None
+                    append_decision(
+                        root,
+                        ts,
+                        agent,
+                        decl_id,
+                        "would_wake",
+                        result.get("evidence", ""),
+                        door,
+                        would_suppress,
+                    )
+                    final_mark.pop("flags_suppression_logged", None)
+            else:
+                if not result.get("condition"):
+                    final_mark.pop("flags_suppression_logged", None)
+                    if mode == "live":
+                        final_mark.pop("suppression_logged", None)
+                        final_mark.pop("attempt_task_id", None)
 
         final_mark["last_evaluated"] = ts
-        marks.setdefault(agent, {})
-        if not isinstance(marks.get(agent), dict):
-            marks[agent] = {}
-        marks[agent][decl_id] = final_mark
+        seat_marks.setdefault(agent, {})
+        if not isinstance(seat_marks.get(agent), dict):
+            seat_marks[agent] = {}
+        seat_marks[agent][decl_id] = final_mark
 
     write_json_atomic(observe_marks_path(root), marks)
+    write_json_atomic(live_marks_path(root), live_marks)
     heartbeat = {
         "ts": ts,
-        "seats": len(observe_seats),
+        "seats": len(active_seats),
         "predicates": predicate_count,
         "fired": fired,
-        "sent": 0,
+        "sent": sent,
         "errors": errors,
     }
     write_json_atomic(heartbeat_path(root), heartbeat)
@@ -1039,7 +1353,7 @@ def tick(state_root=None, now=None):
 
 def observer_main(argv=None):
     parser = argparse.ArgumentParser(prog="wake-observer.py")
-    parser.add_argument("--tick", action="store_true", help="run one observe-mode tick")
+    parser.add_argument("--tick", action="store_true", help="run one observer tick")
     args = parser.parse_args(argv)
     if args.tick:
         tick()
@@ -1155,7 +1469,7 @@ def command_test(args):
     if errors:
         raise CliRefusal("declaration %r is invalid: %s" % (args.id, "; ".join(errors)))
     decl = normalized_declaration(raw)
-    marks = load_json_object(observe_marks_path(root))
+    marks = load_json_object(live_marks_path(root) if seat_mode_for(root, agent) == "live" else observe_marks_path(root))
     agent_marks = marks.get(agent) if isinstance(marks.get(agent), dict) else {}
     evaluation = evaluate_declaration(args.id, decl, agent, agent_marks.get(args.id), True)
     print("decision: %s" % evaluation["decision"])
@@ -1167,8 +1481,10 @@ def command_list(args):
     agent = require_agent()
     root = state_root_path()
     path, data = cli_load_predicates(root, agent)
-    marks = load_json_object(observe_marks_path(root))
+    mode = seat_mode_for(root, agent)
+    marks = load_json_object(live_marks_path(root) if mode == "live" else observe_marks_path(root))
     agent_marks = marks.get(agent) if isinstance(marks.get(agent), dict) else {}
+    cap_decision = "wake" if mode == "live" else "would_wake"
     rows = []
     for raw_id, raw in data["predicates"].items():
         decl_id = str(raw_id)
@@ -1177,7 +1493,7 @@ def command_list(args):
         decl = normalized_declaration(raw) if isinstance(raw, dict) else {}
         enabled = decl.get("enabled") if isinstance(decl.get("enabled"), bool) else False
         state = "invalid" if not valid else ("enabled" if enabled else "disabled")
-        cap = cap_status(root, agent, decl_id, decl.get("cap") if isinstance(decl, dict) else None)
+        cap = cap_status(root, agent, decl_id, decl.get("cap") if isinstance(decl, dict) else None, decision=cap_decision)
         last_evaluated, last_fired = predicate_history(root, agent, decl_id)
         mark = agent_marks.get(decl_id) if isinstance(agent_marks.get(decl_id), dict) else {}
         if isinstance(mark.get("last_evaluated"), str):
@@ -1217,6 +1533,7 @@ def command_list(args):
         )
         return 0
 
+    print("seat: %s — mode: %s" % (agent, mode))
     for row in rows:
         if row["state"] == "invalid":
             print("%s — invalid — %s" % (row["id"], row["reason"]))

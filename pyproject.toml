@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hermes-wake"
-version = "0.2.2"
+version = "0.3.0"
 description = "Host-level proactive wake for agent fleets — per-agent predicate declarations and an observe-first observer"
 readme = "README.md"
 license = { text = "MIT" }
