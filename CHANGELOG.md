@@ -1,6 +1,15 @@
 # Changelog
 
 
+
+## v0.2.2 — 2026-12-23 — fleet-runtime launcher (interpreter)
+
+launchd's `/usr/bin/python3` is Apple's SIP-locked 3.9.6 stub and cannot import `gateway` /
+`hermes_mesh` (no `cryptography`) — measured in the Phase 2 conformance. New
+`scripts/wake-observer-launcher.sh` is the plist's ProgramArguments target: it resolves a modern
+Python (`$WAKE_PYTHON` → the fleet runtime-python probe → `python3` on PATH) and execs the observer
+with the arguments it was given. The plist template points at the launcher.
+
 ## v0.2.1 — 2026-12-23 — tick concurrency cap
 
 The whole-cohort observe pass (13 seats, 32 predicates) had many seats watching the same CPU-bound

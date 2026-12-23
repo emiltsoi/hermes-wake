@@ -6,4 +6,4 @@ evaluates them mechanically on a fixed tick, and an agent-facing CLI.
 Nothing in observe mode is sent — the observer records what it *would* have woken.
 """
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"

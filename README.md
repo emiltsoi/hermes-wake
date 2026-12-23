@@ -39,6 +39,10 @@ cp scripts/wake-observer.plist ~/Library/LaunchAgents/local.hermes.wake-observer
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.hermes.wake-observer.plist
 ```
 
+`ProgramArguments` runs `scripts/wake-observer-launcher.sh`: it resolves a modern Python — `$WAKE_PYTHON`, then
+`$WAKE_PYTHON_RESOLVER` (a command that prints a python path; default the fleet runtime-python probe), then
+`python3` on PATH — because launchd's `/usr/bin/python3` may be too old for the observer's imports.
+
 A launchd agent has no macOS TCC DATA grant on external volumes. If your checkout lives on one, prefix
 `ProgramArguments` with a granted launcher (children inherit its grant) — see the plist comment.
 

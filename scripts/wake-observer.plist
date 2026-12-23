@@ -6,10 +6,14 @@
   launchd starts one invocation per StartInterval and does not start a second instance
   while the previous one is still running.
 
+  ProgramArguments runs scripts/wake-observer-launcher.sh, which resolves a modern Python
+  ($WAKE_PYTHON, or the fleet runtime-python probe, or python3 on PATH). launchd's default
+  /usr/bin/python3 may be too old for the observer's imports.
+
   EDIT the checkout path in ProgramArguments to where you cloned this repo (an absolute
   path is required). If your checkout lives on a volume a launchd agent cannot read
   (macOS TCC), prefix ProgramArguments with a granted launcher:
-  <launcher>, /usr/bin/python3, <checkout>/scripts/wake-observer.py, --tick
+  <launcher>, <checkout>/scripts/wake-observer-launcher.sh, --tick
 -->
 <plist version="1.0">
 <dict>
@@ -17,8 +21,7 @@
     <string>local.hermes.wake-observer</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/python3</string>
-        <string>/Users/you/hermes-wake/scripts/wake-observer.py</string>
+        <string>/Users/you/hermes-wake/scripts/wake-observer-launcher.sh</string>
         <string>--tick</string>
     </array>
     <key>StartInterval</key>
