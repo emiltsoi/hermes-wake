@@ -1412,6 +1412,42 @@ def test_receipt_poll_terminal(monkeypatch, env):
     assert calls["poll"].count(task_id) == 3, "polling stops at the terminal state"
 
 
+def test_receipt_poll_terminal_turn_aborted(monkeypatch, env):
+    """AC-11 names both terminal states; turn_aborted needs its own leg or
+    dropping it from RECEIPT_TERMINAL_STATES leaves the selection green."""
+    module, _memory, calls = live_setup(env, monkeypatch)
+    module.tick()
+    task_id = calls["send"][0]["task_id"]
+
+    answers = [
+        {"answer": "state", "state": "delivered", "session": "agent:main:telegram:dm:7945905361", "ambiguous": False},
+        {"answer": "state", "state": "turn_aborted", "session": "agent:main:telegram:dm:7945905361", "ambiguous": True},
+    ]
+
+    def fake_poll(seat, task_id):
+        calls["poll"].append(task_id)
+        if answers:
+            return answers.pop(0)
+        return {"answer": "state", "state": "turn_aborted", "session": "agent:main:telegram:dm:7945905361", "ambiguous": True}
+
+    monkeypatch.setattr(module.sender, "poll_receipt", fake_poll)
+    for _ in range(2):
+        module.tick()
+
+    rows = read_receipt_rows(env)
+    assert [row["state"] for row in rows] == ["delivered", "turn_aborted"]
+    for row in rows:
+        assert row["message_id"] == task_id
+        assert row["agent"] == "alice"
+        assert row["predicate"] == "memory"
+        assert row["session"] == "agent:main:telegram:dm:7945905361"
+    assert rows[1]["ambiguous"] is True
+
+    assert live_marks(env)["alice"]["memory"]["pending"] == [], "turn_aborted drops the entry"
+    module.tick()
+    assert calls["poll"].count(task_id) == 2, "polling stops at turn_aborted"
+
+
 def test_receipt_poll_unknown_after_T(monkeypatch, env):
     module, _memory, calls = live_setup(env, monkeypatch)
     t0 = datetime.now().astimezone()
