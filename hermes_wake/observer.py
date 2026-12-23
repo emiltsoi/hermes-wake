@@ -753,6 +753,15 @@ def wake_receipts_path(root):
     return Path(root) / "wake-receipts.jsonl"
 
 
+def tick_origin():
+    """Where this tick was launched from — ``launchd`` when the parent is the loader, else ``manual``.
+
+    A tick run by hand inside a Hermes session inherits that session's HERMES_HOME; every
+    wake-log row and heartbeat records which of the two produced it.
+    """
+    return "launchd" if os.getppid() == 1 else "manual"
+
+
 def append_decision(root, ts, agent, predicate, decision, evidence, door, would_suppress=None, message_id=None):
     row = {
         "ts": ts,
@@ -763,6 +772,7 @@ def append_decision(root, ts, agent, predicate, decision, evidence, door, would_
         "message_id": message_id,
         "door": door,
         "would_suppress": would_suppress,
+        "via": tick_origin(),
     }
     append_jsonl(wake_log_path(root), row)
     return row
@@ -1346,6 +1356,7 @@ def tick(state_root=None, now=None):
         "fired": fired,
         "sent": sent,
         "errors": errors,
+        "via": tick_origin(),
     }
     write_json_atomic(heartbeat_path(root), heartbeat)
     return heartbeat

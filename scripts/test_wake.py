@@ -668,7 +668,7 @@ def test_observe_no_send(monkeypatch, env):
     row = rows[0]
     assert row["decision"] == "would_wake"
     assert row["decision"] != "wake"
-    assert set(row) == {"ts", "agent", "predicate", "decision", "evidence", "message_id", "door", "would_suppress"}
+    assert set(row) == {"ts", "agent", "predicate", "decision", "evidence", "message_id", "door", "would_suppress", "via"}
     assert row["message_id"] is None
     assert row["would_suppress"] is None
 
@@ -731,7 +731,7 @@ def test_heartbeat_overwrite(env):
 
     tick_ok(env)
     heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
-    assert set(heartbeat) == {"ts", "seats", "predicates", "fired", "sent", "errors"}
+    assert set(heartbeat) == {"ts", "seats", "predicates", "fired", "sent", "errors", "via"}
     assert heartbeat["seats"] == 1
     assert heartbeat["predicates"] == 1
     assert heartbeat["fired"] == 1
@@ -742,8 +742,33 @@ def test_heartbeat_overwrite(env):
     heartbeat_path.write_text('{"sentinel":true}\n', encoding="utf-8")
     tick_ok(env)
     heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
-    assert set(heartbeat) == {"ts", "seats", "predicates", "fired", "sent", "errors"}
+    assert set(heartbeat) == {"ts", "seats", "predicates", "fired", "sent", "errors", "via"}
     assert heartbeat["sent"] == 0
+
+
+def test_tick_provenance(monkeypatch, env):
+    """A wake-log row and the heartbeat both carry where the tick was launched from."""
+    memory = memory_path(env)
+    memory.write_text("x" * 9, encoding="utf-8")
+    proc = add_count(env, memory, "memory", cap="1/7", pct="0.8", limit="10")
+    assert_added(proc)
+    write_seats(env)
+
+    module = module_for_env(monkeypatch, env)
+    monkeypatch.setattr(module.os, "getppid", lambda: 1)
+    assert module.tick_origin() == "launchd", "a tick whose parent is launchd is a launchd tick"
+    monkeypatch.setattr(module.os, "getppid", lambda: 4242)
+    assert module.tick_origin() == "manual", "any other parent is a manual tick"
+
+    monkeypatch.setattr(module, "tick_origin", lambda: "launchd")
+    heartbeat = module.tick()
+
+    rows = read_log_rows(env)
+    assert len(rows) == 1
+    assert rows[0]["via"] == "launchd"
+    assert heartbeat["via"] == "launchd"
+    on_disk = json.loads((state_dir(env) / "heartbeat.json").read_text(encoding="utf-8"))
+    assert on_disk["via"] == "launchd"
 
 
 def test_seats_filter(env):

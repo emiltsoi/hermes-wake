@@ -10,4 +10,4 @@ receipts. Nothing in observe mode is sent — the observer records what it *woul
 have woken.
 """
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"

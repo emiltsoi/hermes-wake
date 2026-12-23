@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.2 — 2026-12-24 — tick provenance: every wake-log row and the heartbeat carry `via`
+
+`hermes_wake/observer.py` gains `tick_origin()` — `"launchd"` when the process's parent is
+launchd (`os.getppid() == 1`), `"manual"` otherwise. `append_decision` writes `"via":
+tick_origin()` on every wake-log row and the tick's `heartbeat.json` object carries the same
+field, so a row can be attributed to the tick that produced it — a manual tick inside a Hermes
+session inherits that session's `HERMES_HOME` and was indistinguishable from the real one.
+`scripts/test_wake.py`: one new test `test_tick_provenance`; the two exact-key-set assertions
+(wake-log row, heartbeat) gain `via`.
+
+
 ## v0.3.1 — 2026-12-24 — the wake message carries the predicate's `do` text (WO-20261224-8)
 
 The live wake message gains a second line: `you have a turn: <predicate> — <path>\ndo: <text>` — the

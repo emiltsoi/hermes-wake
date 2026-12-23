@@ -56,9 +56,9 @@ Verify: `heartbeat.json` `ts` advances once a minute with `"sent": 0`.
 |---|---|
 | `seats.yaml` | the cohort: `seats: [{agent, mode: observe}]` |
 | `predicates/<agent>.yaml` | the agent's own declarations (written through `wake add`, not by hand) |
-| `wake-log.jsonl` | append-only decisions — `would_wake`, `suppressed:*`, `error`, `declaration_invalid` |
+| `wake-log.jsonl` | append-only decisions — `would_wake`, `suppressed:*`, `error`, `declaration_invalid`; every row carries `via: launchd\|manual` |
 | `wake-flags.jsonl` | the agent's flags (`stale | meaningless | wrong-door | too-often`) |
-| `heartbeat.json` | one object per tick: `ts · seats · predicates · fired · sent · errors` |
+| `heartbeat.json` | one object per tick: `ts · seats · predicates · fired · sent · errors · via` |
 | `marks.observe.json` | the edge-trigger marks |
 
 ## Declarations
