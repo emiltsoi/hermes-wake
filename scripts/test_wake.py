@@ -1135,6 +1135,7 @@ def test_live_message_text(monkeypatch, env):
     module.tick()
     assert calls["send"][0]["message"] == (
         "you have a turn: memory — ~/.hermes/fleet/state/wake/predicates/alice.yaml"
+        "\ndo: run memory-management in this session"
     )
 
 

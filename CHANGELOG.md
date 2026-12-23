@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.3.1 — 2026-12-24 — the wake message carries the predicate's `do` text (WO-20261224-8)
+
+The live wake message gains a second line: `you have a turn: <predicate> — <path>\ndo: <text>` — the
+one-line `do` from the declaration, so the reader can act from the message itself.
 
 
 ## v0.3.0 — 2026-12-23 — Phase 2: live W2S wakes (WO-20261223-6)

@@ -1148,7 +1148,7 @@ def live_fire(root, ts, now, seat, decl_id, decl, result):
     task_id = mark.get("attempt_task_id")
     if not isinstance(task_id, str) or not task_id:
         task_id = str(uuid.uuid4())
-    message = "you have a turn: %s — ~/.hermes/fleet/state/wake/predicates/%s.yaml" % (decl_id, agent)
+    message = "you have a turn: %s — ~/.hermes/fleet/state/wake/predicates/%s.yaml\ndo: %s" % (decl_id, agent, decl.get("do", ""))
     try:
         ok, sent_id, reason = sender.send_wake(seat, message, door, task_id)
     except Exception as exc:  # an injected seam that raises is a send_failed
