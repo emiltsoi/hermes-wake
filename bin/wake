@@ -1,0 +1,29 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""wake — the wife-facing proactive-wake CLI.
+
+The implementation lives beside the observer so `wake test` and the observer use the
+same evaluator object, not a copied approximation of it.
+"""
+
+import importlib.util
+import os
+import sys
+
+sys.dont_write_bytecode = True
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_OBSERVER = os.path.normpath(os.path.join(_HERE, "..", "scripts", "wake-observer.py"))
+
+
+def _load_observer():
+    spec = importlib.util.spec_from_file_location("wake_observer_impl", _OBSERVER)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load %s" % _OBSERVER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+if __name__ == "__main__":
+    sys.exit(_load_observer().cli_main(sys.argv[1:]))

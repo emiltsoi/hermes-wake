@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  local.hermes.wake-observer — Phase 1 observe mode.
+  launchd starts one tick invocation every 60 seconds and does not start a second
+  instance while the previous invocation is still running.
+  ProgramArguments goes through /usr/local/libexec/fleet-host: macOS TCC denies a
+  launchd agent direct DATA access on the external volume (every seat profile is a
+  symlink to /Volumes/External/...), and fleet-host's granted children inherit it.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.hermes.wake-observer</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/fleet-host</string>
+        <string>/usr/bin/python3</string>
+        <string>/Users/emil/repos/hermes-wake/scripts/wake-observer.py</string>
+        <string>--tick</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>60</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/Users/emil/Library/Logs/hermes-wake-observer.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/emil/Library/Logs/hermes-wake-observer.err.log</string>
+</dict>
+</plist>
